@@ -12,6 +12,8 @@ from hashlib import md5
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .pytuya import DecodeError, unpack_gcm
+
 _LOGGER = logging.getLogger(__name__)
 
 UDP_KEY = md5(b"yGAdlopoPVldABfn").digest()
@@ -50,6 +52,12 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
         )
 
         self._listeners = await asyncio.gather(listener, encrypted_listener)
+        try:
+            self._listeners.append(await loop.create_datagram_endpoint(
+                lambda: self, local_addr=("0.0.0.0", 7000), reuse_port=True
+            ))
+        except OSError as exc:
+            _LOGGER.debug("Tuya 3.5 broadcast listener unavailable: %s", exc)
         _LOGGER.debug("Listening to broadcasts on UDP port 6666 and 6667")
 
     def close(self):
@@ -60,13 +68,23 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         """Handle received broadcast message."""
-        data = data[20:-8]
         try:
-            data = decrypt_udp(data)
-        except Exception:  # pylint: disable=broad-except
-            data = data.decode()
-
-        decoded = json.loads(data)
+            if data.startswith(bytes.fromhex("00006699")):
+                if len(data) < 50:
+                    return
+                payload = unpack_gcm(data, UDP_KEY).payload.rstrip(b"\0")
+            else:
+                payload = data[20:-8]
+                try:
+                    payload = decrypt_udp(payload)
+                except (ValueError, IndexError):
+                    pass
+            decoded = json.loads(payload)
+        except (DecodeError, ValueError, UnicodeError):
+            return
+        if not isinstance(decoded, dict) or not decoded.get("gwId"):
+            return
+        decoded.setdefault("ip", addr[0])
         self.device_found(decoded)
 
     def device_found(self, device):

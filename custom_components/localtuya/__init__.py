@@ -100,7 +100,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
         """Update address of device if it has changed."""
         device_ip = device["ip"]
         device_id = device["gwId"]
-        product_key = device["productKey"]
+        product_key = device.get("productKey")
 
         # If device is not in cache, check if a config entry exists
         entry = async_config_entry_by_device_id(hass, device_id)
@@ -127,7 +127,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
             new_data[CONF_DEVICES][device_id][CONF_HOST] = device_ip
             device_cache[device_id] = device_ip
 
-        if dev_entry.get(CONF_PRODUCT_KEY) != product_key:
+        if product_key and dev_entry.get(CONF_PRODUCT_KEY) != product_key:
             updated = True
             new_data[CONF_DEVICES][device_id][CONF_PRODUCT_KEY] = product_key
 
