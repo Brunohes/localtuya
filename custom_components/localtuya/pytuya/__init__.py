@@ -41,6 +41,7 @@ import binascii
 import hmac
 import json
 import logging
+import os
 import struct
 import time
 import weakref
@@ -48,6 +49,8 @@ from abc import ABC, abstractmethod
 from collections import namedtuple
 from hashlib import md5, sha256
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -263,6 +266,41 @@ class ContextualLogger:
         return self._logger.exception(msg, *args)
 
 
+# Tuya 3.5 authenticates the header after the prefix. The length includes
+# the 12-byte IV and 16-byte tag, but excludes the four-byte suffix.
+GCM_HEADER = struct.Struct(">IHIII")
+GCM_PREFIX = 0x6699
+GCM_SUFFIX = bytes.fromhex("00009966")
+
+
+def pack_gcm(seqno, command, payload, key):
+    iv = os.urandom(12)
+    header = GCM_HEADER.pack(GCM_PREFIX, 0, seqno, command, 28 + len(payload))
+    return header + iv + AESGCM(key).encrypt(iv, payload, header[4:]) + GCM_SUFFIX
+
+
+def unpack_gcm(frame, key):
+    prefix, _, seqno, command, length = GCM_HEADER.unpack_from(frame)
+    start = GCM_HEADER.size
+    if (prefix != GCM_PREFIX or length < 28 or len(frame) != start + length + 4
+            or not frame.endswith(GCM_SUFFIX)):
+        raise DecodeError("Invalid Tuya 3.5 frame")
+    try:
+        payload = AESGCM(key).decrypt(
+            frame[start:start + 12], frame[start + 12:-4], frame[4:start]
+        )
+    except InvalidTag as exc:
+        raise DecodeError("Invalid Tuya 3.5 authentication tag") from exc
+    # Replies may have a four-byte success code before their data; the
+    # binary handshake challenge can itself start with four zero bytes.
+    if command == SESS_KEY_NEG_RESP:
+        if len(payload) == 52 and payload.startswith(bytes(4)):
+            payload = payload[4:]
+    elif payload.startswith(bytes(4)):
+        payload = payload[4:]
+    return TuyaMessage(seqno, command, 0, payload, 0, True)
+
+
 def pack_message(msg, hmac_key=None):
     """Pack a TuyaMessage into bytes."""
     end_fmt = MESSAGE_END_FMT_HMAC if hmac_key else MESSAGE_END_FMT
@@ -416,6 +454,7 @@ class MessageDispatcher(ContextualLogger):
     # so they can't be waited for like other messages.
     # This is a hack to allow waiting for heartbeats.
     HEARTBEAT_SEQNO = -100
+    CONTROL_SEQNO = -103
     RESET_SEQNO = -101
     SESS_KEY_SEQNO = -102
 
@@ -467,6 +506,17 @@ class MessageDispatcher(ContextualLogger):
             if len(self.buffer) < header_len:
                 break
 
+            if self.version == 3.5:
+                prefix, _, _, _, length = GCM_HEADER.unpack_from(self.buffer)
+                if prefix != GCM_PREFIX or not 28 <= length <= 0x10000:
+                    self.buffer = b""
+                    raise DecodeError("Invalid Tuya 3.5 frame header")
+                end = GCM_HEADER.size + length + len(GCM_SUFFIX)
+                if len(self.buffer) < end:
+                    break
+                frame, self.buffer = self.buffer[:end], self.buffer[end:]
+                self._dispatch(unpack_gcm(frame, self.local_key))
+                continue
             header = parse_header(self.buffer)
             hmac_key = self.local_key if self.version == 3.4 else None
             msg = unpack_message(
@@ -478,6 +528,9 @@ class MessageDispatcher(ContextualLogger):
     def _dispatch(self, msg):
         """Dispatch a message to someone that is listening."""
         self.debug("Dispatching message CMD %r %s", msg.cmd, msg)
+        if (self.version == 3.5 and msg.cmd == CONTROL_NEW
+                and self.CONTROL_SEQNO in self.listeners):
+            msg = msg._replace(seqno=self.CONTROL_SEQNO)
         if msg.seqno in self.listeners:
             # self.debug("Dispatching sequence number %d", msg.seqno)
             sem = self.listeners[msg.seqno]
@@ -590,6 +643,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         self.dps_cache = {}
         self.local_nonce = b"0123456789abcdef"  # not-so-random random key
         self.remote_nonce = b""
+        self._exchange_lock = asyncio.Lock()
 
     def set_version(self, protocol_version):
         """Set the device version and eventually start available DPs detection."""
@@ -599,7 +653,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         if protocol_version == 3.2:  # 3.2 behaves like 3.3 with type_0d
             # self.version = 3.3
             self.dev_type = "type_0d"
-        elif protocol_version == 3.4:
+        elif protocol_version in (3.4, 3.5):
             self.dev_type = "v3.4"
 
     def error_json(self, number=None, payload=None):
@@ -665,7 +719,14 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
     def data_received(self, data):
         """Received data from device."""
         # self.debug("received data=%r", binascii.hexlify(data))
-        self.dispatcher.add_data(data)
+        try:
+            self.dispatcher.add_data(data)
+        except DecodeError:
+            if self.version != 3.5:
+                raise
+            self.debug("Invalid 3.5 response; closing connection")
+            self.dispatcher.abort()
+            self.transport.close()
 
     def connection_lost(self, exc):
         """Disconnected from device."""
@@ -742,6 +803,15 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
 
     async def exchange(self, command, dps=None):
         """Send and receive a message, returning response from device."""
+        if self.version == 3.5:
+            async with self._exchange_lock:
+                if self.real_local_key == self.local_key:
+                    if not await self._negotiate_session_key():
+                        raise DecodeError("Tuya 3.5 session negotiation failed")
+                return await self._exchange(command, dps)
+        return await self._exchange(command, dps)
+
+    async def _exchange(self, command, dps):
         if self.version == 3.4 and self.real_local_key == self.local_key:
             self.debug("3.4 device: negotiating a new session key")
             await self._negotiate_session_key()
@@ -763,6 +833,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             seqno = MessageDispatcher.HEARTBEAT_SEQNO
         elif payload.cmd == UPDATEDPS:
             seqno = MessageDispatcher.RESET_SEQNO
+        elif self.version == 3.5 and payload.cmd == CONTROL_NEW:
+            seqno = MessageDispatcher.CONTROL_SEQNO
 
         enc_payload = self._encode_message(payload)
         self.transport.write(enc_payload)
@@ -787,7 +859,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 dev_type,
                 self.dev_type,
             )
-            return await self.exchange(command, dps)
+            return await self._exchange(command, dps)
         return payload
 
     async def status(self):
@@ -817,7 +889,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         Args:
             dps([int]): list of dps to update, default=detected&whitelisted
         """
-        if self.version in [3.2, 3.3, 3.4]:  # 3.2 behaves like 3.3 with type_0d
+        if self.version in [3.2, 3.3, 3.4, 3.5]:  # 3.2 behaves like 3.3 with type_0d
             if dps is None:
                 if not self.dps_cache:
                     await self.detect_available_dps()
@@ -867,7 +939,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             if "dps" in data:
                 self.dps_cache.update(data["dps"])
 
-            if self.dev_type == "type_0a":
+            if self.dev_type == "type_0a" or self.version == 3.5:
                 return self.dps_cache
         self.debug("Detected dps: %s", self.dps_cache)
         return self.dps_cache
@@ -911,7 +983,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 payload = payload[len(self.version_header) :]
                 # self.debug("removing type_0d 3.x header=%r", payload)
 
-            if self.version != 3.4:
+            if self.version < 3.4:
                 try:
                     # self.debug("decrypting=%r", payload)
                     payload = cipher.decrypt(payload, False)
@@ -970,6 +1042,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
     async def _negotiate_session_key(self):
         self.local_key = self.real_local_key
 
+        if self.version == 3.5:
+            self.local_nonce = os.urandom(16)
         rkey = await self.exchange_quick(
             MessagePayload(SESS_KEY_NEG_START, self.local_nonce), 2
         )
@@ -985,20 +1059,21 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             return False
 
         payload = rkey.payload
-        try:
-            # self.debug("decrypting %r using %r", payload, self.real_local_key)
-            cipher = AESCipher(self.real_local_key)
-            payload = cipher.decrypt(payload, False, decode_text=False)
-        except Exception as ex:
-            self.debug(
-                "session key step 2 decrypt failed, payload=%r with len:%d (%s)",
-                payload,
-                len(payload),
-                ex,
-            )
-            return False
+        if self.version == 3.4:
+            try:
+                # self.debug("decrypting %r using %r", payload, self.real_local_key)
+                cipher = AESCipher(self.real_local_key)
+                payload = cipher.decrypt(payload, False, decode_text=False)
+            except Exception as ex:
+                self.debug(
+                    "session key step 2 decrypt failed, payload=%r with len:%d (%s)",
+                    payload,
+                    len(payload),
+                    ex,
+                )
+                return False
 
-        self.debug("decrypted session key negotiation step 2: payload=%r", payload)
+            self.debug("decrypted session key negotiation step 2: payload=%r", payload)
 
         if len(payload) < 48:
             self.debug("session key negotiation step 2 failed, too short response")
@@ -1007,12 +1082,14 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         self.remote_nonce = payload[:16]
         hmac_check = hmac.new(self.local_key, self.local_nonce, sha256).digest()
 
-        if hmac_check != payload[16:48]:
+        if not hmac.compare_digest(hmac_check, payload[16:48]):
             self.debug(
                 "session key negotiation step 2 failed HMAC check! wanted=%r but got=%r",
                 binascii.hexlify(hmac_check),
                 binascii.hexlify(payload[16:48]),
             )
+
+            return False
 
         # self.debug("session local nonce: %r remote nonce: %r", self.local_nonce, self.remote_nonce)
         rkey_hmac = hmac.new(self.local_key, self.remote_nonce, sha256).digest()
@@ -1023,17 +1100,26 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         )
         # self.debug("Session nonce XOR'd: %r" % self.local_key)
 
-        cipher = AESCipher(self.real_local_key)
-        self.local_key = self.dispatcher.local_key = cipher.encrypt(
-            self.local_key, False, pad=False
-        )
-        self.debug("Session key negotiate success! session key: %r", self.local_key)
+        if self.version == 3.5:
+            self.local_key = AESGCM(self.real_local_key).encrypt(
+                self.local_nonce[:12], self.local_key, None
+            )[:16]
+        else:
+            cipher = AESCipher(self.real_local_key)
+            self.local_key = cipher.encrypt(self.local_key, False, pad=False)
+        self.dispatcher.local_key = self.local_key
         return True
 
     # adds protocol header (if needed) and encrypts
     def _encode_message(self, msg):
         hmac_key = None
         payload = msg.payload
+        if self.version == 3.5:
+            if msg.cmd not in NO_PROTOCOL_HEADER_CMDS:
+                payload = self.version_header + payload
+            packet = pack_gcm(self.seqno, msg.cmd, payload, self.local_key)
+            self.seqno += 1
+            return packet
         self.cipher = AESCipher(self.local_key)
         if self.version == 3.4:
             hmac_key = self.local_key
@@ -1120,6 +1206,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             # complain about missing attribs, so just include them all unless otherwise specified
             json_data = {"gwId": "", "devId": "", "uid": "", "t": ""}
 
+        if isinstance(json_data, dict):
+            json_data = json_data.copy()
         if "gwId" in json_data:
             if gwId is not None:
                 json_data["gwId"] = gwId
